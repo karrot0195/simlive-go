@@ -26,5 +26,7 @@ skills:
   description: make test
 - name: db query
   description: podman exec simlive_postgres psql -U postgres -d simlive
+- name: start partner
+  description: make start-partner
 rules: []
 features_file: .specific/project-features.yaml

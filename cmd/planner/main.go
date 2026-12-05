@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -14,7 +13,6 @@ import (
 
 	"simlive/internal/api"
 	"simlive/internal/configs"
-	customerrors "simlive/internal/custom-errors"
 	"simlive/internal/lifecycle"
 	"simlive/internal/models"
 	"simlive/internal/planner"
@@ -268,11 +266,6 @@ func prepareDateWithRetry(ctx context.Context, p *planner.Planner, ch models.Pla
 
 	prepErr := p.ProcessEPGToTimelineWithRetry(ctx, ch, dayStart.Format(configs.DATE_FORMAT_YYYY_MM_DD))
 	if prepErr != nil && ctx.Err() == nil {
-		if errors.Is(prepErr, customerrors.UnspportStreamSchema) {
-			p.MarkChannelFailed(ctx, ch.ID, "Unsupported stream schema")
-			return
-		}
-
 		logger.Info(fmt.Sprintf("[Planner] ProcessEPGToTimeline(%s, %s) error: %v", ch.ID, dayStart.Format(configs.DATE_FORMAT_YYYY_MM_DD), prepErr))
 	}
 

@@ -51,6 +51,59 @@ func TestPadScheduleToCoverDayLeadInAndTail(t *testing.T) {
 	}
 }
 
+func TestBuildFillerItemsCoversGapFromAnchor(t *testing.T) {
+	items := []models.PartnerScheduleItem{
+		makeScheduleItem("A", "2026-12-01 08:00:00", "2026-12-01 09:00:00"),
+		makeScheduleItem("B", "2026-12-01 09:00:00", "2026-12-01 10:00:00"),
+	}
+	from, _ := utils.ParseLocalTime("2026-12-01 15:25:36")
+	horizon, _ := utils.ParseLocalTime("2026-12-02 00:00:00")
+
+	fillers := buildFillerItems(items, from, horizon)
+	if len(fillers) == 0 {
+		t.Fatal("expected filler items")
+	}
+
+	first, _ := utils.ParseLocalTime(fillers[0].LocalDateStart)
+	if !first.Equal(from) {
+		t.Fatalf("first filler starts %s, want %s", first, from)
+	}
+	last, _ := utils.ParseLocalTime(fillers[len(fillers)-1].LocalDateEnd)
+	if last.Before(horizon) {
+		t.Fatalf("fillers end %s, want >= horizon %s", last, horizon)
+	}
+
+	prevEnd := from
+	for i, f := range fillers {
+		s, _ := utils.ParseLocalTime(f.LocalDateStart)
+		e, _ := utils.ParseLocalTime(f.LocalDateEnd)
+		if !s.Equal(prevEnd) {
+			t.Fatalf("filler %d starts %s, want %s (must be contiguous)", i, s, prevEnd)
+		}
+		if !e.After(s) {
+			t.Fatalf("filler %d has non-positive duration", i)
+		}
+		prevEnd = e
+	}
+}
+
+func TestAppendTailAnchorsAtLastEnd(t *testing.T) {
+	items := []models.PartnerScheduleItem{
+		makeScheduleItem("A", "2026-12-01 08:00:00", "2026-12-01 09:00:00"),
+	}
+	horizon, _ := utils.ParseLocalTime("2026-12-01 11:00:00")
+
+	out := appendTail(items, horizon)
+	if len(out) != 3 {
+		t.Fatalf("items = %d, want 3", len(out))
+	}
+	s, _ := utils.ParseLocalTime(out[1].LocalDateStart)
+	want, _ := utils.ParseLocalTime("2026-12-01 09:00:00")
+	if !s.Equal(want) {
+		t.Fatalf("tail filler starts %s, want %s", s, want)
+	}
+}
+
 func TestPadScheduleToCoverDayNoLeadInWhenNowAfterFirst(t *testing.T) {
 	items := []models.PartnerScheduleItem{
 		makeScheduleItem("A", "2026-10-28 08:00:00", "2026-10-28 09:00:00"),

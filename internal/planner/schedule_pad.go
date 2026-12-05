@@ -118,9 +118,21 @@ func appendTail(items []models.PartnerScheduleItem, horizon time.Time) []models.
 	if err != nil {
 		return items
 	}
-	gap := horizon.Sub(lastEnd)
-	if gap <= 0 {
+	shifted := buildFillerItems(items, lastEnd, horizon)
+	if len(shifted) == 0 {
 		return items
+	}
+	return append(items, shifted...)
+}
+
+// buildFillerItems repeats schedule items (head first, wrapping) into a
+// contiguous block that starts exactly at from and covers the gap to the
+// horizon. Item times are rewritten to the block clock so the existing
+// processor handles them unchanged; inline ad markers shift along.
+func buildFillerItems(items []models.PartnerScheduleItem, from, horizon time.Time) []models.PartnerScheduleItem {
+	gap := horizon.Sub(from)
+	if gap <= 0 || len(items) == 0 {
+		return nil
 	}
 
 	var selected []models.PartnerScheduleItem
@@ -151,11 +163,11 @@ func appendTail(items []models.PartnerScheduleItem, horizon time.Time) []models.
 	}
 
 	if len(selected) == 0 {
-		return items
+		return nil
 	}
 
 	shifted := make([]models.PartnerScheduleItem, len(selected))
-	currentStart := lastEnd
+	currentStart := from
 	for i, original := range selected {
 		start, _ := utils.ParseLocalTime(original.LocalDateStart)
 		end, _ := utils.ParseLocalTime(original.LocalDateEnd)
@@ -172,8 +184,7 @@ func appendTail(items []models.PartnerScheduleItem, horizon time.Time) []models.
 
 		currentStart = newEnd
 	}
-
-	return append(items, shifted...)
+	return shifted
 }
 
 func cloneScheduleItem(item models.PartnerScheduleItem) models.PartnerScheduleItem {

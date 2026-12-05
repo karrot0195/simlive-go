@@ -3,10 +3,10 @@ package planner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path"
 	"simlive/internal/configs"
-	customerrors "simlive/internal/custom-errors"
 	"simlive/internal/models"
 	"simlive/internal/utils"
 	"strconv"
@@ -20,6 +20,12 @@ var PreRollDelaysSec = []float64{8, 4}
 var PreRollCUEINDelaysSec = []float64{4}
 
 const DefaulStreamName = "Default Stream"
+
+// ErrOldFormatStream marks a programme whose stream cannot be scheduled
+// because the declared schema layout is not actually present in storage
+// (missing or empty playout.m3u8, master playlist without media segments, or
+// no PTS durations). The programme is skipped and logged, never fatal.
+var ErrOldFormatStream = errors.New("old format stream")
 
 // streamStorageBase returns the bucket-inclusive storage base path for a
 // stream. The XML EPG's stream_id already carries the storage bucket (rclone
@@ -113,6 +119,7 @@ type SegmentProcessor struct {
 	processingSegments []models.SegmentItem
 
 	runningTime        float64
+	prevItemIncomplete bool
 	totalSegmentsAdded int64
 	channelID          string
 	horizon            time.Time
@@ -142,12 +149,85 @@ func anchorTimelineStart(epgStart float64, itemEnd time.Time, nowLocal time.Time
 	return start
 }
 
+// anchorForItem picks the clock start for one schedule item given the timeline
+// tail. When the previous item ended before its slot (skipped old-format
+// stream, exhausted asset), the tail is kept: jumping to the item's EPG start
+// would punch a dead-air hole into the timeline.
+func anchorForItem(epgStart float64, itemEnd time.Time, nowLocal time.Time, running float64, prevIncomplete bool) float64 {
+	if prevIncomplete {
+		return running
+	}
+	return anchorTimelineStart(epgStart, itemEnd, nowLocal, running)
+}
+
+// itemWasIncomplete reports whether a processed schedule item failed to cover
+// its scheduled slot (early end, exhausted asset, or no known slot end). The
+// next item must then continue from the tail instead of its EPG start.
+func itemWasIncomplete(running, itemEndUnix float64) bool {
+	if itemEndUnix <= 0 {
+		return true
+	}
+	return running+1e-6 < itemEndUnix
+}
+
+// segSpec is one schedulable .ts segment parsed from a media playlist.
+type segSpec struct {
+	line             string
+	ptsStart, ptsEnd int64
+	duration         float64
+}
+
+// parseSegmentSpecs extracts .ts segment specs from an m3u8 body. Durations
+// come from #EXT-X-PTS-RANGE comments; lines without one yield a zero
+// duration and make the manifest unschedulable (old format).
+func parseSegmentSpecs(content string) []segSpec {
+	var specs []segSpec
+	var ptsStart, ptsEnd int64
+	for _, line := range strings.Split(content, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "#EXT-X-PTS-RANGE:"):
+			parts := strings.Split(strings.TrimPrefix(line, "#EXT-X-PTS-RANGE:"), "-")
+			if len(parts) == 2 {
+				ptsStart, _ = strconv.ParseInt(parts[0], 10, 64)
+				ptsEnd, _ = strconv.ParseInt(parts[1], 10, 64)
+			}
+		case strings.HasSuffix(line, ".ts"):
+			specs = append(specs, segSpec{
+				line:     line,
+				ptsStart: ptsStart,
+				ptsEnd:   ptsEnd,
+				duration: (float64(ptsEnd) - float64(ptsStart)) / configs.TICKS,
+			})
+		}
+	}
+	return specs
+}
+
+// oldFormatReason reports why a parsed manifest cannot be scheduled; empty
+// means the manifest is fine.
+func oldFormatReason(specs []segSpec) string {
+	if len(specs) == 0 {
+		return "manifest has no .ts media segments"
+	}
+	var total float64
+	for _, s := range specs {
+		total += s.duration
+	}
+	if total <= 0 {
+		return "manifest has no #EXT-X-PTS-RANGE durations"
+	}
+	return ""
+}
+
 func (sp *SegmentProcessor) ProcessScheduleItem(item models.PartnerScheduleItem, channel models.PlayoutChannel, nowLocal time.Time) error {
 	if err := sp.ctx.Err(); err != nil {
 		return err
 	}
 
 	if len(item.Programme.ProgrammeStreams) == 0 {
+		sp.logger.Warn("programme has no streams, skipping", "programme", item.Programme.Name)
+		sp.prevItemIncomplete = true
 		return nil
 	}
 	// get main stream with IsVod=true and IsTrailer=false
@@ -161,12 +241,16 @@ func (sp *SegmentProcessor) ProcessScheduleItem(item models.PartnerScheduleItem,
 		}
 	}
 	if stream == nil || stream.StreamID == "" {
+		sp.logger.Warn("programme has no schedulable VOD stream, skipping", "programme", item.Programme.Name)
+		sp.prevItemIncomplete = true
 		return nil
 	}
 
 	if stream.SchemaVersion < configs.STREAM_SCHEMA_VERSION {
-		sp.logger.Warn("unsport schema ", "StreamID", stream.StreamID)
-		return customerrors.UnspportStreamSchema
+		sp.logger.Warn("[OLD-FORMAT] stream schema too old, skipping programme",
+			"stream_id", stream.StreamID, "schema", stream.SchemaVersion, "required", configs.STREAM_SCHEMA_VERSION)
+		sp.prevItemIncomplete = true
+		return nil
 	}
 
 	startTime, err := utils.ParseLocalTime(item.LocalDateStart)
@@ -182,7 +266,7 @@ func (sp *SegmentProcessor) ProcessScheduleItem(item models.PartnerScheduleItem,
 	}
 
 	epgStartUnix := float64(startTime.Unix())
-	sp.runningTime = anchorTimelineStart(epgStartUnix, endTime, nowLocal, sp.runningTime)
+	sp.runningTime = anchorForItem(epgStartUnix, endTime, nowLocal, sp.runningTime, sp.prevItemIncomplete)
 
 	// Ads come from EPG programmes flagged as ads (interval insertion removed)
 	// and from inline <ads/> markers in the XML EPG.
@@ -192,7 +276,17 @@ func (sp *SegmentProcessor) ProcessScheduleItem(item models.PartnerScheduleItem,
 	if !endTime.IsZero() {
 		itemEnd = float64(endTime.Unix())
 	}
-	return sp.processStreamSegments(*stream, adCtx, item.Programme.Ads, itemEnd)
+	if err := sp.processStreamSegments(*stream, adCtx, item.Programme.Ads, itemEnd); err != nil {
+		if errors.Is(err, ErrOldFormatStream) {
+			// Already logged at the detection site. Skip the programme; the
+			// next one continues from the tail so no dead air is scheduled.
+			sp.prevItemIncomplete = true
+			return nil
+		}
+		return err
+	}
+	sp.prevItemIncomplete = itemWasIncomplete(sp.runningTime, itemEnd)
+	return nil
 }
 
 func (sp *SegmentProcessor) processAdBreak(ad models.PartnerAdBreak, adCtx *adBreakContext) error {
@@ -216,29 +310,7 @@ func (sp *SegmentProcessor) processAdBreak(ad models.PartnerAdBreak, adCtx *adBr
 		return fmt.Errorf("failed to fetch ad m3u8: %w", err)
 	}
 
-	lines := strings.Split(m3u8Content, "\n")
-	type segSpec struct {
-		line             string
-		ptsStart, ptsEnd int64
-		duration         float64
-	}
-	var specs []segSpec
-	var ptsStart, ptsEnd int64
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		switch {
-		case strings.HasPrefix(line, "#EXT-X-PTS-RANGE:"):
-			ptsRange := strings.TrimPrefix(line, "#EXT-X-PTS-RANGE:")
-			parts := strings.Split(ptsRange, "-")
-			if len(parts) == 2 {
-				ptsStart, _ = strconv.ParseInt(parts[0], 10, 64)
-				ptsEnd, _ = strconv.ParseInt(parts[1], 10, 64)
-			}
-		case strings.HasSuffix(line, ".ts"):
-			calculatedDuration := (float64(ptsEnd) - float64(ptsStart)) / configs.TICKS
-			specs = append(specs, segSpec{line: line, ptsStart: ptsStart, ptsEnd: ptsEnd, duration: calculatedDuration})
-		}
-	}
+	specs := parseSegmentSpecs(m3u8Content)
 	if len(specs) == 0 {
 		// no restore
 		return nil
@@ -331,39 +403,15 @@ func (sp *SegmentProcessor) processStreamSegments(stream models.PartnerProgramme
 		return fmt.Errorf("failed to fetch m3u8: %w", err)
 	}
 
-	lines := strings.Split(m3u8Content, "\n")
-
-	// First pass: collect the segment descriptors so the first/last ad segment
-	// of an EPG ad programme can be identified for cue-out / cue-in boundaries.
-	type segSpec struct {
-		line             string
-		ptsStart, ptsEnd int64
-		duration         float64
-	}
-	var specs []segSpec
-	var ptsStart, ptsEnd int64
-
-	for _, line := range lines {
-		if err := sp.ctx.Err(); err != nil {
-			return err
-		}
-		line = strings.TrimSpace(line)
-		switch {
-		case strings.HasPrefix(line, "#EXT-X-PTS-RANGE:"):
-			ptsRange := strings.TrimPrefix(line, "#EXT-X-PTS-RANGE:")
-			parts := strings.Split(ptsRange, "-")
-			if len(parts) == 2 {
-				ptsStart, _ = strconv.ParseInt(parts[0], 10, 64)
-				ptsEnd, _ = strconv.ParseInt(parts[1], 10, 64)
-			}
-		case strings.HasSuffix(line, ".ts"):
-			calculatedDuration := (float64(ptsEnd) - float64(ptsStart)) / configs.TICKS
-			specs = append(specs, segSpec{line: line, ptsStart: ptsStart, ptsEnd: ptsEnd, duration: calculatedDuration})
-		}
-	}
-
-	if len(specs) == 0 {
-		return nil
+	// A schema-3 stream whose declared playout manifest is missing/empty (the
+	// S3 backend returns an empty body for absent objects) or that carries no
+	// schedulable media is an old-format asset: log it for re-preparation and
+	// skip the programme.
+	specs := parseSegmentSpecs(m3u8Content)
+	if reason := oldFormatReason(specs); reason != "" {
+		sp.logger.Warn("[OLD-FORMAT] stream manifest cannot be scheduled, skipping programme",
+			"stream_id", streamID, "manifest", m3u8Path, "reason", reason)
+		return fmt.Errorf("%w: %s", ErrOldFormatStream, reason)
 	}
 
 	// Pre-roll cues on the preceding content segment when an ad break starts.
@@ -531,6 +579,62 @@ func (sp *SegmentProcessor) stampPreRollCues(adCtx *adBreakContext) {
 
 func (sp *SegmentProcessor) timelineKey() string {
 	return timelineKeyFor(sp.channelID)
+}
+
+// maxAutoFillPasses bounds the end-of-day fill loop; one pass normally
+// suffices, extras only happen when filler items turn out unschedulable.
+const maxAutoFillPasses = 10
+
+// fillToEndOfDay repeats schedule items until the timeline reaches the day
+// horizon, so skipped old-format programmes or short assets never leave the
+// tail (or holes) short of end of day. Items that already produced segments
+// (worked) are preferred; the full item list is the fallback source.
+func (sp *SegmentProcessor) fillToEndOfDay(channel models.PlayoutChannel, items, worked []models.PartnerScheduleItem, nowLocal time.Time) error {
+	if sp.horizon.IsZero() || sp.runningTime <= 0 {
+		return nil
+	}
+	source := worked
+	if len(source) == 0 {
+		source = items
+	}
+	for pass := 0; sp.runningTime < float64(sp.horizon.Unix()) && pass < maxAutoFillPasses; pass++ {
+		from := time.Unix(int64(sp.runningTime), 0)
+		fillers := buildFillerItems(source, from, sp.horizon)
+		if len(fillers) == 0 {
+			return nil
+		}
+		progressed := false
+		for _, item := range fillers {
+			if err := sp.ctx.Err(); err != nil {
+				return err
+			}
+			if isEndOfTimeline(sp.horizon, sp.runningTime) {
+				break
+			}
+			beforeRT, beforeSegs := sp.runningTime, sp.totalSegmentsAdded
+			if err := sp.ProcessScheduleItem(item, channel, nowLocal); err != nil {
+				if errors.Is(err, ErrEndOfTimeline) {
+					break
+				}
+				return err
+			}
+			if sp.runningTime > beforeRT || sp.totalSegmentsAdded > beforeSegs {
+				progressed = true
+			}
+		}
+		if !progressed {
+			sp.logger.Warn("[OLD-FORMAT] auto-fill stalled: no filler item produced segments",
+				"tail", time.Unix(int64(sp.runningTime), 0).Format(time.TimeOnly),
+				"horizon", sp.horizon.Format(time.TimeOnly))
+			return nil
+		}
+	}
+	if sp.runningTime < float64(sp.horizon.Unix()) {
+		sp.logger.Warn("[OLD-FORMAT] auto-fill pass limit reached before horizon",
+			"tail", time.Unix(int64(sp.runningTime), 0).Format(time.TimeOnly),
+			"horizon", sp.horizon.Format(time.TimeOnly))
+	}
+	return nil
 }
 
 func (sp *SegmentProcessor) flush() error {

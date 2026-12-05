@@ -78,6 +78,71 @@ func hasSpliceType(inserts []models.SpliceInsert, typ string) bool {
 	return false
 }
 
+func TestAnchorForItem(t *testing.T) {
+	now := time.Date(2026, 12, 1, 14, 40, 0, 0, time.Local)
+	epgStart := float64(time.Date(2026, 12, 1, 15, 55, 32, 0, time.Local).Unix())
+	end := time.Date(2026, 12, 1, 17, 17, 5, 0, time.Local)
+	tail := float64(time.Date(2026, 12, 1, 15, 25, 36, 0, time.Local).Unix())
+
+	t.Run("previous item incomplete continues from tail (no dead-air jump)", func(t *testing.T) {
+		if got := anchorForItem(epgStart, end, now, tail, true); got != tail {
+			t.Fatalf("got %.0f, want tail %.0f", got, tail)
+		}
+	})
+
+	t.Run("previous item complete keeps grid anchoring", func(t *testing.T) {
+		if got := anchorForItem(epgStart, end, now, tail, false); got != epgStart {
+			t.Fatalf("got %.0f, want epg start %.0f", got, epgStart)
+		}
+	})
+}
+
+func TestItemWasIncomplete(t *testing.T) {
+	end := 1796115332.0
+	if itemWasIncomplete(end, end) {
+		t.Fatal("item that filled its slot must be complete")
+	}
+	if itemWasIncomplete(end+4, end) {
+		t.Fatal("item that overran its slot must be complete")
+	}
+	if !itemWasIncomplete(end-30, end) {
+		t.Fatal("item that ended early must be incomplete")
+	}
+	if !itemWasIncomplete(0, end) {
+		t.Fatal("untouched tail must be incomplete")
+	}
+	if !itemWasIncomplete(end, 0) {
+		t.Fatal("missing slot end must be incomplete")
+	}
+}
+
+func TestParseSegmentSpecsAndOldFormat(t *testing.T) {
+	good := "#EXTM3U\n#EXTINF:4.003989\n#EXT-X-PTS-RANGE:133508-493867\nvod_000.ts\n#EXT-X-PTS-RANGE:493868-854227\nvod_001.ts\n"
+	specs := parseSegmentSpecs(good)
+	if len(specs) != 2 {
+		t.Fatalf("specs = %d, want 2", len(specs))
+	}
+	if specs[0].duration <= 0 {
+		t.Fatalf("duration must come from PTS-RANGE, got %f", specs[0].duration)
+	}
+	if reason := oldFormatReason(specs); reason != "" {
+		t.Fatalf("good specs flagged as old format: %s", reason)
+	}
+
+	master := "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=815104\nL_0/vod.m3u8\n"
+	if specs := parseSegmentSpecs(master); len(specs) != 0 {
+		t.Fatalf("master playlist specs = %d, want 0", len(specs))
+	}
+	if reason := oldFormatReason(parseSegmentSpecs(master)); reason == "" {
+		t.Fatal("empty specs must be flagged as old format")
+	}
+
+	noPts := "#EXTM3U\n#EXTINF:7.52,\nvod_000.ts\n#EXTINF:4.16,\nvod_001.ts\n"
+	if reason := oldFormatReason(parseSegmentSpecs(noPts)); reason == "" {
+		t.Fatal("specs without PTS-RANGE durations must be flagged as old format")
+	}
+}
+
 func TestAnchorTimelineStart(t *testing.T) {
 	now := time.Date(2026, 11, 2, 16, 44, 0, 0, time.Local)
 	buffer := float64(utils.GetPlannerSettings().WindowBufferSeconds)

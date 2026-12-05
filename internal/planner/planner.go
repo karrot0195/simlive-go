@@ -12,13 +12,17 @@ import (
 
 	"simlive/internal/api"
 	"simlive/internal/configs"
-	customerrors "simlive/internal/custom-errors"
 	"simlive/internal/models"
 	"simlive/internal/storage"
 	"simlive/internal/utils"
 )
 
 var ErrEndOfTimeline = errors.New("end of timeline reached - processing complete")
+
+// ErrNoPlayableSchedule means planning finished without a single playable
+// segment (e.g. every schedule item is an old-format stream the planner had
+// to skip). The caller must treat the day as NOT prepared.
+var ErrNoPlayableSchedule = errors.New("planning produced no playable segments")
 
 // ErrNoScheduleData means the provider returned no usable schedule and the
 // channel has no retained schedule to fall back to. The caller must treat the
@@ -197,6 +201,8 @@ func (p *Planner) planScheduleItems(ctx context.Context, channel models.PlayoutC
 		logger:          utils.GetLogger(fmt.Sprintf("%s:%s", "PLANNER", channel.ID)),
 	}
 
+	worked := make([]models.PartnerScheduleItem, 0, len(items))
+
 	for _, item := range items {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -205,12 +211,27 @@ func (p *Planner) planScheduleItems(ctx context.Context, channel models.PlayoutC
 			break
 		}
 
+		before := processor.totalSegmentsAdded
 		if err := processor.ProcessScheduleItem(item, channel, nowLocal); err != nil {
 			if errors.Is(err, ErrEndOfTimeline) {
 				break
 			}
 			return err
 		}
+		if processor.totalSegmentsAdded > before {
+			worked = append(worked, item)
+		}
+	}
+
+	// Old-format skips and assets that end before their slot can leave the
+	// day partially covered: repeat working schedule items until the horizon
+	// so the timeline has no holes and fills to end of day.
+	if err := processor.fillToEndOfDay(channel, items, worked, nowLocal); err != nil {
+		return err
+	}
+
+	if processor.totalSegmentsAdded == 0 {
+		return fmt.Errorf("%w: channel=%s date=%s", ErrNoPlayableSchedule, channel.ID, processDate.Format(configs.DATE_FORMAT_YYYY_MM_DD))
 	}
 
 	// Sync the last segment into Redis.
@@ -488,10 +509,6 @@ func (p *Planner) ProcessEPGToTimelineWithRetry(ctx context.Context, ch models.P
 		}
 		if lastErr = p.ProcessEPGToTimeline(ctx, ch, dateStr); lastErr == nil {
 			return nil
-		}
-
-		if errors.Is(lastErr, customerrors.UnspportStreamSchema) {
-			break
 		}
 
 		if i > attempts {

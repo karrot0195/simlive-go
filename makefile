@@ -68,7 +68,6 @@ start-all: build
 	@$(MAKE) start-api
 	@$(MAKE) start-planner
 	@$(MAKE) start-engines
-	@$(MAKE) start-partner
 	@echo ""
 	@echo "All services started in background."
 	@echo "Tail logs with: make logs  (or: tail -f $(LOG_DIR)/*.log)"
