@@ -53,7 +53,7 @@ Run from the repo root. Needs `python3` (stdlib) and `redis-cli`. No pip.
 |---|---|---|
 | Channel id | `--channel` (required) | — |
 | EPG date | `--date YYYY-MM-DD` | local today |
-| Partner base URL | `--epg-url` | `$EPG_API_URL` → `partner.yaml` `base_url` → `https://api2.espx.cloud` |
+| Partner base URL | `--epg-url` | `$EPG_API_URL` → `partner.yaml` `base_url` → `https://partner.cloud` |
 | Redis address | `--redis-addr` | `$REDIS_ADDR` → `.env` → `localhost:6379` |
 | WindowBufferSeconds | `--buffer` (default 120) | `utils.GetPlannerSettings().WindowBufferSeconds` |
 | Horizon | `--horizon` (`end-of-day` or `HH:MM`) | end of local day |

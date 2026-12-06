@@ -28,7 +28,7 @@ Run from the repo root. Requires `python3` and `redis-cli` in PATH; no pip packa
 ## How It Works
 
 1. Reads `simlive:timeline:<session-id>` (a zset scored by start time) with `ZRANGE 0 -1`.
-2. Parses each member as JSON; groups entries by **source stream** = `storage_path` up to (not including) `{rendition}`, e.g. `espx-video-lib:espx-video-lib/v2/<asset-id>`.
+2. Parses each member as JSON; groups entries by **source stream** = `storage_path` up to (not including) `{rendition}`, e.g. `partner-video-lib:partner-video-lib/v2/<asset-id>`.
 3. Dedupes duplicate rows (ad-break marker rows appear twice — once with `splice_inserts`, once without — same `sequence`+`storage_path`).
 4. Sorts by `running_time`, then `sequence`.
 5. Flags segments with `abs(duration - 4.003989) > 0.01` and reports runs of >= `--min-run` (default 2) consecutive non-4s segments per stream, plus a `consecutive_pairs` count.

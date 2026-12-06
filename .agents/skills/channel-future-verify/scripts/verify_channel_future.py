@@ -52,7 +52,7 @@ def read_env_value(key: str, default: str | None = None) -> str | None:
     return default
 
 
-def partner_base_url(cli_arg: str | None) -> str:
+def partner_base_url(cli_arg: str | None) -> str | None:
     if cli_arg:
         return cli_arg.rstrip("/")
     if os.environ.get("EPG_API_URL"):
@@ -63,8 +63,7 @@ def partner_base_url(cli_arg: str | None) -> str:
             m = re.match(r"^\s*base_url:\s*(.+?)\s*$", line)
             if m:
                 return m.group(1).strip().strip('"').strip("'").rstrip("/")
-    return "https://api2.espx.cloud"
-
+    return None
 
 def local_tz_offset() -> str:
     off = dt.datetime.now().astimezone().utcoffset() or dt.timedelta(0)
@@ -253,6 +252,11 @@ def main() -> int:
     tz = local_tz_offset()
     date = args.date or now.strftime("%Y-%m-%d")
     base_url = partner_base_url(args.epg_url)
+
+    if base_url is None:
+        print("Missing partner URL", file=sys.stderr)
+        return 1
+
     addr = args.redis_addr or read_env_value("REDIS_ADDR") or "localhost:6379"
 
     if args.horizon == "end-of-day":
