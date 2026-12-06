@@ -151,10 +151,20 @@ func anchorTimelineStart(epgStart float64, itemEnd time.Time, nowLocal time.Time
 
 // anchorForItem picks the clock start for one schedule item given the timeline
 // tail. When the previous item ended before its slot (skipped old-format
-// stream, exhausted asset), the tail is kept: jumping to the item's EPG start
-// would punch a dead-air hole into the timeline.
+// stream, exhausted asset), the tail is kept as long as it is still inside the
+// retained window: jumping to the item's EPG start would punch a dead-air hole
+// into the timeline.
+//
+// A stale tail (unset, or already behind now-WindowBufferSeconds) must NOT be
+// kept. On a fresh plan every item before the live edge is skipped without
+// advancing the clock, so running stays at 0 while prevIncomplete may already
+// be true (e.g. a zero-stream programme). Returning that stale tail would start
+// the clock near the epoch: every segment lands before now-WindowBufferSeconds,
+// gets filtered out, and the channel is reported as "no playable segments".
+// Re-anchoring lets the clock reach the live edge and emit coverage again.
 func anchorForItem(epgStart float64, itemEnd time.Time, nowLocal time.Time, running float64, prevIncomplete bool) float64 {
-	if prevIncomplete {
+	liveStart := float64(nowLocal.Unix() - int64(utils.GetPlannerSettings().WindowBufferSeconds))
+	if prevIncomplete && running >= liveStart {
 		return running
 	}
 	return anchorTimelineStart(epgStart, itemEnd, nowLocal, running)

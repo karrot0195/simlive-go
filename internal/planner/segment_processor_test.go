@@ -95,6 +95,19 @@ func TestAnchorForItem(t *testing.T) {
 			t.Fatalf("got %.0f, want epg start %.0f", got, epgStart)
 		}
 	})
+
+	t.Run("incomplete item with stale tail re-anchors to live edge", func(t *testing.T) {
+		// Fresh plan: past items are skipped without advancing the clock, so the
+		// tail is 0 while prevIncomplete is already true. Keeping 0 would start
+		// the clock at the epoch and drop every segment.
+		buffer := float64(utils.GetPlannerSettings().WindowBufferSeconds)
+		liveEdge := float64(now.Unix()) - buffer
+		inProgress := time.Date(2026, 12, 1, 13, 0, 0, 0, time.Local)
+		inProgressEnd := time.Date(2026, 12, 1, 16, 0, 0, 0, time.Local)
+		if got := anchorForItem(float64(inProgress.Unix()), inProgressEnd, now, 0, true); got != liveEdge {
+			t.Fatalf("got %.0f, want live edge %.0f (stale tail must not be kept)", got, liveEdge)
+		}
+	})
 }
 
 func TestItemWasIncomplete(t *testing.T) {
