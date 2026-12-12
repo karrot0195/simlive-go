@@ -63,7 +63,7 @@ start-partner:
 	@$(call kill_if_running,partner)
 	@$(call start_service,partner,$(BIN_DIR)/partner)
 
-start-all: build
+dev: build
 	@echo "Starting all services..."
 	@$(MAKE) start-api
 	@$(MAKE) start-planner
@@ -75,6 +75,10 @@ start-all: build
 
 build-testredis:
 	go build -o bin/testredis ./cmd/testredis/
+
+build-check-assets:
+	@mkdir -p $(BIN_DIR)
+	go build -o $(BIN_DIR)/check-assets ./cmd/check-assets/
 
 build:
 	@mkdir -p $(BIN_DIR)
@@ -155,6 +159,7 @@ clean-logs: stop
 help:
 	@echo "Available targets:"
 	@echo "  build          Build api, planner, engines, partner"
+	@echo "  build-check-assets  Build the EPG asset consistency checker"
 	@echo "  build-client   Build the client"
 	@echo "  start-api      Start API service"
 	@echo "  start-planner  Start planner service"

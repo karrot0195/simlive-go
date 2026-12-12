@@ -2,7 +2,6 @@ package api
 
 import (
 	"encoding/json"
-	"encoding/xml"
 	"fmt"
 	"log"
 	"net/http"
@@ -156,28 +155,8 @@ func (c *PartnerClient) GetEPGScheduleItemsFromXML(channelID, date, tz string) (
 		return nil, fmt.Errorf("upstream returned status %d", resp.StatusCode)
 	}
 
-	type xmlAd struct {
-		Path     string `xml:"path,attr"`
-		Duration string `xml:"duration,attr"`
-		Start    string `xml:"start,attr"`
-		Value    string `xml:",chardata"`
-	}
-	type xmlStream struct {
-		StreamID string `xml:"stream_id,attr"`
-	}
-	type xmlProgramme struct {
-		Start   string      `xml:"start,attr"`
-		Stop    string      `xml:"stop,attr"`
-		IsAds   string      `xml:"is_ads,attr"`
-		Ads     []xmlAd     `xml:"ads"`
-		Streams []xmlStream `xml:"stream"`
-	}
-	type xmlTV struct {
-		Programmes []xmlProgramme `xml:"programme"`
-	}
-
-	var tv xmlTV
-	if err := xml.NewDecoder(resp.Body).Decode(&tv); err != nil {
+	tv, err := partner.DecodeEPGXML(resp.Body)
+	if err != nil {
 		return nil, err
 	}
 

@@ -144,7 +144,6 @@ func TestAPIApplyDefaults(t *testing.T) {
 	}
 }
 
-
 func TestXMLFieldValidation(t *testing.T) {
 	cases := []struct {
 		name    string

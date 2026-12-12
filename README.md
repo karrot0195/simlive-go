@@ -97,6 +97,7 @@ Systemd units and build/deploy scripts live under `config/`.
 
 ```bash
 make build        # build api, planner, engines -> config/bin/
+make build-check-assets  # build the EPG asset consistency checker -> bin/check-assets
 make build-client # build Vue client
 make start-all    # build + start all services
 make stop         # stop all services
@@ -111,7 +112,7 @@ make tidy         # go mod tidy
 ## Project Structure
 
 ```
-cmd/        Go binaries: api, planner, engines, partner, plus dev tools (pmt-verify, scte35-check, hls-watch, test-stream, testredis)
+cmd/        Go binaries: api, planner, engines, partner, plus dev tools (pmt-verify, scte35-check, hls-watch, test-stream, testredis, check-assets)
 internal/   Core packages: models, storage, api, planner, engine, downloader, partner, utils, configs, lifecycle, custom-errors, verify
 client/     Vue 3 + Vite + Vuetify admin UI
 config/     Build/deploy scripts and binaries (config/bin/)
@@ -129,6 +130,21 @@ specs/      Feature specifications
 - `hls-watch` — monitors an HLS playlist, analyzes segments (PTS, SCTE-35, PMT).
 - `test-stream` — synthetic test stream generator for load/segment testing.
 - `testredis` — Redis test/debug utility.
+- `check-assets` — verifies an EPG pull's assets: every `stream_id`'s `vod.m3u8`/`playout.m3u8`
+  declares the same segments, each declared `.ts` exists in every rung with `size > 0`, and the
+  engine-published `playlist.m3u8` resolves.
+
+  ```sh
+  go run ./cmd/check-assets --channel <channel-id> --date 2026-12-11
+  go run ./cmd/check-assets --channel <channel-id> --date 2026-12-11,2026-12-12,2026-12-13
+  go run ./cmd/check-assets --url 'https://api2.espx.cloud/common/channel/epg/<id>?%24include_metadata=true&date=2026-12-11&tz=%2B07%3A00'
+  go run ./cmd/check-assets --channel <channel-id> --json --strict
+  ```
+
+  Exit codes: `0` pass, `1` inconsistencies, `2` usage/config/fetch error. Needs `rclone`
+  configured for the storage remote and, for the served-playlist half, a reachable API
+  (`--api`, default `$API_ADDR`). Writes one markdown report per channel to
+  `reports/<channel-name>-<channel-id>.md` (override with `--report`; disable with `--no-report`).
 
 ## Requirements
 

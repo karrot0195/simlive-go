@@ -3,9 +3,12 @@ package storage
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os/exec"
+	"sort"
+	"strings"
 	"time"
 )
 
@@ -15,10 +18,20 @@ import (
 // `rclone cat` used to block a whole channel's EPG walk, and with parallel
 // channel processing (PLANNER_WORKERS) an unbounded hang would stall every
 // worker that touches the bucket.
-type RcloneService struct{}
+type RcloneService struct {
+	// Bin overrides the rclone executable path. Empty means "rclone" on PATH.
+	Bin string
+}
 
 func NewRcloneService() *RcloneService {
 	return &RcloneService{}
+}
+
+func (r *RcloneService) bin() string {
+	if r != nil && r.Bin != "" {
+		return r.Bin
+	}
+	return "rclone"
 }
 
 // catTimeout bounds `rclone cat` (manifest reads: per-stream m3u8 + the ads
@@ -38,7 +51,7 @@ func (r *RcloneService) Cat(parentCtx context.Context, remotePath string) (strin
 	}
 	ctx, cancel := context.WithTimeout(parentCtx, catTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "rclone", "cat", remotePath)
+	cmd := exec.CommandContext(ctx, r.bin(), "cat", remotePath)
 	var out bytes.Buffer
 	var stderr bytes.Buffer
 	cmd.Stdout = &out
@@ -55,7 +68,7 @@ func (r *RcloneService) Cat(parentCtx context.Context, remotePath string) (strin
 func (r *RcloneService) CopyTo(parentCtx context.Context, srcRemotePath, localDestPath string) error {
 	ctx, cancel := context.WithTimeout(parentCtx, copyTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "rclone", "copyto", srcRemotePath, localDestPath)
+	cmd := exec.CommandContext(ctx, r.bin(), "copyto", srcRemotePath, localDestPath)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 
@@ -71,4 +84,76 @@ func (r *RcloneService) CopyTo(parentCtx context.Context, srcRemotePath, localDe
 		return fmt.Errorf("rclone copyto error: %v, stderr: %s", err, stderr.String())
 	}
 	return nil
+}
+
+// listTimeout bounds directory listings. A rung can hold thousands of `.ts`
+// objects, so this is more generous than the manifest read timeout.
+const listTimeout = 30 * time.Second
+
+// RemoteFile is one object returned by `rclone lsjson`.
+type RemoteFile struct {
+	Path  string `json:"Path"`
+	Name  string `json:"Name"`
+	Size  int64  `json:"Size"`
+	IsDir bool   `json:"IsDir"`
+}
+
+// ListJSON lists the files directly under remoteDir via `rclone lsjson`
+// (non-recursive, files only). A missing directory is an error so callers can
+// distinguish "empty rung" from "rung does not exist".
+func (r *RcloneService) ListJSON(parentCtx context.Context, remoteDir string) ([]RemoteFile, error) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, listTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, r.bin(), "lsjson", "--files-only", remoteDir)
+	var out, stderr bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("rclone lsjson %s: %v, stderr: %s", remoteDir, err, stderr.String())
+	}
+	return parseLsjson(out.Bytes())
+}
+
+// ListDirs lists the immediate subdirectories of remoteDir via
+// `rclone lsf --dirs-only`. Trailing slashes are stripped.
+func (r *RcloneService) ListDirs(parentCtx context.Context, remoteDir string) ([]string, error) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, listTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, r.bin(), "lsf", "--dirs-only", remoteDir)
+	var out, stderr bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("rclone lsf --dirs-only %s: %v, stderr: %s", remoteDir, err, stderr.String())
+	}
+
+	var dirs []string
+	for _, line := range strings.Split(out.String(), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		dirs = append(dirs, strings.TrimSuffix(line, "/"))
+	}
+	sort.Strings(dirs)
+	return dirs, nil
+}
+
+func parseLsjson(data []byte) ([]RemoteFile, error) {
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, nil
+	}
+	var files []RemoteFile
+	if err := json.Unmarshal(data, &files); err != nil {
+		return nil, fmt.Errorf("parse rclone lsjson: %w", err)
+	}
+	return files, nil
 }
